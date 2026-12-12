@@ -1,4 +1,4 @@
-﻿import { test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
@@ -17,10 +17,10 @@ test("shared probes, automatic stop, failures and persisted history", async t =>
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   const handlers = {};
-  let data, report, dispose;
+  let data, report, pulse, dispose;
   const bb = {
     events: {on: (name, fn) => handlers[name] = fn},
-    rpc: {register: (_, api) => report = api.report},
+    rpc: {register: (_, api) => { report = api.report; pulse = api.pulse; }},
     storage: {kv: {get: () => data, set: (_, value) => data = structuredClone(value)}},
     realtime: {publish() {}}, cli: {register() {}}, log: {error: assert.fail},
     onDispose: fn => dispose = fn
@@ -33,7 +33,15 @@ test("shared probes, automatic stop, failures and persisted history", async t =>
   await new Promise(resolve => setTimeout(resolve, 2100));
   assert.equal(calls.length, 4);
   assert.equal((await report())[1].points.length, 1);
+  assert.equal(await pulse({threadId:"unknown"}), null);
+  const a = () => pulse({threadId:"a"});
+  assert.equal((await a()).count, 2);
+  assert.equal((await a()).end, 0);
+  const before = (await a()).silence;
+  handlers["experimental_thread.events"](event("a"));
+  assert.ok((await a()).silence < before);
   handlers["thread.idle"](event("a"));
+  assert.ok((await a()).end > 0);
   handlers["thread.failed"]({...event("b"), error:"timed out"});
   await new Promise(resolve => setTimeout(resolve, 2100));
   assert.equal(calls.length, 4);

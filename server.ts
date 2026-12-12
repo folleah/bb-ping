@@ -1,4 +1,4 @@
-﻿import { connect } from "node:tls";
+import { connect } from "node:tls";
 import { performance } from "node:perf_hooks";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -22,7 +22,14 @@ const runSchema = z.object({
   }))
 });
 export type Run = z.infer<typeof runSchema>;
+const pulseSchema = z.object({
+  end: z.number(), outcome: z.string(), host: z.string(), silence: z.number(),
+  probeAge: z.number(), main: measurement.nullable(), reference: measurement.nullable(),
+  errors: z.number(), count: z.number()
+});
+export type Pulse = z.infer<typeof pulseSchema>;
 export const rpcContract = defineRpcContract({
+  pulse: { input: z.object({threadId: z.string()}), output: pulseSchema.nullable() },
   report: { input: z.null(), output: z.array(runSchema) }
 });
 
@@ -54,6 +61,7 @@ function probe(host: string, signal: AbortSignal): Promise<Measurement> {
 }
 
 export default async function plugin(bb: BbPluginApi) {
+  const lastEvent = new Map<string, number>();
   const active = new Map<string, Run>();
   const history = (await bb.storage.kv.get<Run[]>("runs")) ?? [];
   const report = () => [...active.values(), ...history];
@@ -89,6 +97,7 @@ export default async function plugin(bb: BbPluginApi) {
     flight = undefined;
   }
   function start(thread: {id: string, providerId: string}) {
+    lastEvent.set(thread.id, Date.now());
     if (active.has(thread.id)) return;
     active.set(thread.id, {id: thread.id, provider: thread.providerId,
       host: target(thread.providerId), start: Date.now(), end: 0, outcome: "", points: []});
@@ -96,11 +105,13 @@ export default async function plugin(bb: BbPluginApi) {
       timer = setInterval(tick, 2000);
       void tick();
     }
+    bb.realtime.publish("ping-lifecycle", Date.now());
     changed();
   }
   function finish(id: string, outcome: string) {
     const run = active.get(id);
     if (!run) return;
+    lastEvent.delete(id);
     active.delete(id);
     if (!active.size) stop();
     run.end = Date.now();
@@ -110,6 +121,7 @@ export default async function plugin(bb: BbPluginApi) {
     while (Buffer.byteLength(JSON.stringify(history)) > 240000 && history.length > 1) history.pop();
     writes = writes.then(async () => { await bb.storage.kv.set("runs", history); })
       .catch(e => { bb.log.error(String(e)); });
+    bb.realtime.publish("ping-lifecycle", Date.now());
     changed();
   }
   bb.events.on("thread.active", ({thread}) => start(thread));
@@ -122,7 +134,23 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("thread.archived", ({thread}) => finish(thread.id, "Архив"));
   bb.events.on("thread.deleted", ({thread}) => finish(thread.id, "Удалено"));
   bb.onDispose(async () => { stop(); active.clear(); await writes; });
-  bb.rpc.register(rpcContract, {report: async () => report()});
+  bb.rpc.register(rpcContract, {
+    report: async () => report(),
+    pulse: async ({threadId}) => {
+      const r = active.get(threadId) ?? history.find(item => item.id === threadId);
+      if (!r) return null;
+      const last = r.points.at(-1);
+      const now = Date.now();
+      return {
+        end: r.end, outcome: r.outcome, host: r.host,
+        silence: now - (lastEvent.get(threadId) ?? r.start),
+        probeAge: now - (last?.at ?? r.start),
+        main: last?.main ?? null, reference: last?.reference ?? null,
+        count: r.points.length,
+        errors: r.points.filter(p => p.main?.error || p.reference.error).length
+      };
+    }
+  });
   bb.cli.register({
     name: "ping", summary: "PING network diagnostics",
     commands: [{name:"list", summary:"Show active and recent runs", usage:"bb ping list"}],
