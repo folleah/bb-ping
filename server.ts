@@ -22,7 +22,43 @@ const runSchema = z.object({
   }))
 });
 export type Run = z.infer<typeof runSchema>;
+// Keep command arguments, provider payloads and model output out of RPC and storage.
+const activitySchema = z.object({kind:z.string(), detail:z.string(), age:z.number()});
+function describe(type:string, payload:unknown) {
+  const d = payload as {item?:{type?:string,command?:string}, detail?:string, summary?:string, message?:string};
+  if (type === "provider/error" || type === "provider/warning") {
+    const text = [d.detail,d.summary,d.message].join(" ");
+    const http = text.match(/(?:status|HTTP)\s+(\d{3})/i)?.[1];
+    const retry = text.match(/Reconnecting\W+(\d+\/\d+)/i)?.[1];
+    const kind = /Falling back from WebSockets/i.test(text) ? "https" :
+      /Reconnecting/i.test(text) ? "retry" : type === "provider/error" ? "error" : "warning";
+    return {kind,detail:[retry,http && "HTTP "+http].filter(Boolean).join(" · ")};
+  }
+  let kind = "waiting";
+  let detail = "";
+  if (type === "client/turn/requested") kind = "sending";
+  if (type === "item/started") {
+    const item = d.item;
+    switch (item?.type) {
+      case "commandExecution": {
+        kind = "command";
+        const cmd = typeof item.command === "string" ? item.command : "";
+        detail = cmd.match(/^(?:npm(?:\.cmd)? (?:test|run build)|git (?:status|diff)|cargo test|pytest)\b/i)?.[0] ?? "";
+        if (/^Get-Content\s/i.test(cmd)) kind = "read";
+        if (/^(rg|Select-String)\s/i.test(cmd)) kind = "search";
+        break;
+      }
+      case "reasoning": kind = "thinking"; break;
+      case "agentMessage": kind = "writing"; break;
+      case "fileChange": kind = "edit"; break;
+      case "webSearch": kind = "web"; break;
+      default: kind = "tool";
+    }
+  }
+  return {kind,detail};
+}
 const pulseSchema = z.object({
+  activity:activitySchema.nullable(),
   end: z.number(), outcome: z.string(), host: z.string(), silence: z.number(),
   probeAge: z.number(), main: measurement.nullable(), reference: measurement.nullable(),
   errors: z.number(), count: z.number()
@@ -141,8 +177,24 @@ export default async function plugin(bb: BbPluginApi) {
       if (!r) return null;
       const last = r.points.at(-1);
       const now = Date.now();
+      let activity = null;
+      if (!r.end) {
+        try {
+          const [event] = await bb.sdk.threads.events.list({
+            threadId, order:"desc", limit:1,
+            types:["client/turn/requested","turn/input/accepted","item/started","item/completed",
+              "provider/error","provider/warning"]
+          });
+          if (event && event.createdAt >= r.start-2000) {
+            activity = {...describe(event.type,event.data),age:Math.max(0,now-event.createdAt)};
+          }
+        } catch {
+          // A timeline read failure must not look like a BB heartbeat failure.
+          activity = {kind:"unknown",detail:"",age:0};
+        }
+      }
       return {
-        end: r.end, outcome: r.outcome, host: r.host,
+        activity, end: r.end, outcome: r.outcome, host: r.host,
         silence: now - (lastEvent.get(threadId) ?? r.start),
         probeAge: now - (last?.at ?? r.start),
         main: last?.main ?? null, reference: last?.reference ?? null,

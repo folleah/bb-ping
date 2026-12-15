@@ -119,10 +119,68 @@ function TitleStatus({threadId}: {threadId:string}) {
     observer.observe(mount.parentElement ?? row.parentElement ?? row,{childList:true,subtree:true});
     return () => { observer.disconnect(); mount.remove(); };
   },[threadId]);
-  const status = <Heartbeat key={threadId} threadId={threadId}/>;
-  return <><span hidden ref={anchor}/>{target ? createPortal(status,target) : status}</>;
+  return <><span hidden ref={anchor}/><Heartbeat key={threadId} threadId={threadId} target={target}/></>;
 }
-function Heartbeat({threadId}: {threadId:string}) {
+const labels = {
+  sending:["Отправка запроса","Sending request"], waiting:["Ожидание ответа","Waiting for response"],
+  retry:["Переподключение","Reconnecting"], https:["Переход с WebSocket на HTTPS","Switching from WebSocket to HTTPS"],
+  error:["Ошибка провайдера","Provider error"], warning:["Предупреждение провайдера","Provider warning"],
+  command:["Выполнение команды","Running command"], read:["Чтение файла","Reading file"],
+  search:["Поиск по проекту","Searching project"], thinking:["Модель обрабатывает запрос","Model processing"],
+  writing:["Формирование ответа","Writing response"], edit:["Изменение файлов","Editing files"],
+  web:["Поиск в интернете","Searching the web"], tool:["Вызов инструмента","Using tool"],
+  unknown:["Нет данных о действии","Activity unavailable"]
+};
+
+// Hide only the native placeholder, never replace React-owned text nodes.
+function LiveActivity({text}: {text:string}) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [target,setTarget] = useState<HTMLElement|null>(null);
+  useEffect(() => {
+    const row = ref.current?.closest("[data-thread-header-rows]");
+    let root = row?.parentElement;
+    while (root && !root.querySelector("[data-thread-window]")) root = root.parentElement;
+    if (!root || root.querySelectorAll("[data-thread-header-rows]").length !== 1) return;
+    const pane = root.querySelector("[data-thread-window]");
+    if (!pane) return;
+    const mount = document.createElement("span");
+    mount.style.cssText = "display:inline-flex;align-items:center;margin-inline:6px;font-size:13px";
+    let label:HTMLElement|undefined;
+    let previous = "";
+    function restore() {
+      if (label) label.style.display = previous;
+      label = undefined;
+      mount.remove();
+    }
+    function update() {
+      if (label && label.isConnected && mount.isConnected && matches(label)) return;
+      restore();
+      label = Array.from(pane!.querySelectorAll<HTMLElement>(
+        ".mt-4.flex.min-h-7.items-center.text-muted-foreground > span, [data-motion=shine]"
+      )).reverse().find(el => matches(el) && el.getClientRects().length > 0 &&
+        !el.closest("pre,code,[contenteditable=true],[aria-hidden=true]"));
+      if (label) {
+        previous = label.style.display;
+        label.after(mount);
+        label.style.display = "none";
+      }
+      setTarget(label ? mount : null);
+    }
+    function matches(el:HTMLElement) {
+      return /^(Working|Работаю|В работе)(?:\.{3}|…)?$/i.test(el.textContent?.trim() ?? "");
+    }
+    let frame = 0;
+    const observer = new MutationObserver(() => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; update(); });
+    });
+    observer.observe(pane,{subtree:true,characterData:true,childList:true});
+    update();
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); restore(); };
+  },[]);
+  const status = <span style={{fontSize:13,fontVariantNumeric:"tabular-nums",paddingInline:8}}>{text}</span>;
+  return <><span hidden ref={ref}/>{target ? createPortal(status,target) : status}</>;
+}
+function Heartbeat({threadId,target}: {threadId:string,target:HTMLElement|null}) {
   const rpc = useRpc<typeof rpcContract>();
   const [sample, setSample] = useState<{data: Pulse | null, at:number}>();
   const [now, setNow] = useState(Date.now);
@@ -192,9 +250,20 @@ function Heartbeat({threadId}: {threadId:string}) {
         t("Отдельная проверка TLS с сервера BB","Independent TLS check from the BB server"));
     }
   }
-  return <Tip.Provider delayDuration={150}>
+  const indicator = <Tip.Provider delayDuration={150}>
     <Indicator icon={icon} color={color} lines={lines}/>
   </Tip.Provider>;
+  const live = data && !data.end;
+  const activity = data?.activity;
+  const [ru,en] = labels[activity?.kind as keyof typeof labels] ?? labels.waiting;
+  const seconds = Math.floor(((activity?.age ?? data?.silence ?? 0)+age)/1000);
+  const quiet = Math.floor(((data?.silence ?? 0)+age)/1000);
+  const text = failed || age >= 8000 ? lines.join(" · ") :
+    [t(ru,en),activity?.detail,seconds+sec,quiet>=60 && t("Без событий ","No events for ")+quiet+sec]
+      .filter(Boolean).join(" · ");
+  if (live) lines.unshift(text);
+  return <>{target ? createPortal(indicator,target) : indicator}
+    {live && <LiveActivity text={text}/>}</>;
 }
 function stats(samples: Sample[], {t,ms}:Locale) {
   const values = samples.flatMap(m => m && !m.error ? [m.ms] : []);

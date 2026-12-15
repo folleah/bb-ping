@@ -18,7 +18,9 @@ test("shared probes, automatic stop, failures and persisted history", async t =>
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   const handlers = {};
   let data, report, pulse, dispose;
+  let latest;
   const bb = {
+    sdk:{threads:{events:{list:async()=>latest?[latest]:[]}}},
     events: {on: (name, fn) => handlers[name] = fn},
     rpc: {register: (_, api) => { report = api.report; pulse = api.pulse; }},
     storage: {kv: {get: () => data, set: (_, value) => data = structuredClone(value)}},
@@ -37,6 +39,17 @@ test("shared probes, automatic stop, failures and persisted history", async t =>
   const a = () => pulse({threadId:"a"});
   assert.equal((await a()).count, 2);
   assert.equal((await a()).end, 0);
+  const activity = async (type,data) => {
+    latest={type,data,createdAt:Date.now()};
+    return (await a()).activity;
+  };
+  const retry=await activity("provider/error",{detail:"Reconnecting... 3/5 unexpected status 403 Forbidden"});
+  assert.equal(retry.kind,"retry");
+  assert.equal(retry.detail,"3/5 · HTTP 403");
+  assert.equal((await activity("provider/warning",{summary:"Falling back from WebSockets to HTTPS"})).kind,"https");
+  const command=await activity("item/started",{item:{type:"commandExecution",command:"npm test --secret"}});
+  assert.equal(command.detail,"npm test");
+  assert.equal((await activity("item/completed",{})).kind,"waiting");
   const before = (await a()).silence;
   handlers["experimental_thread.events"](event("a"));
   assert.ok((await a()).silence < before);
